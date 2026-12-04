@@ -1,3 +1,5 @@
+import os
+import stat
 import unittest
 import tempfile
 import threading
@@ -33,6 +35,34 @@ class ReconnectTests(unittest.TestCase):
         self.assertEqual(snapshot['revision'], 1)
         self.assertEqual(snapshot['moves'], ['e2e4'])
         self.assertEqual(snapshot['color'], 'black')
+
+        self.assertFalse(snapshot['opponent_disconnected'])
+
+    def test_resume_with_both_players_disconnected(self):
+        self.rooms.on_disconnect('white')
+        self.rooms.on_disconnect('black')
+        deliveries = self.rooms.handle_message('new_black', {'type': 'RESUME', 'token': self.black['token']})
+        snapshot = next(msg for conn, msg in deliveries if conn == 'new_black')
+        self.assertTrue(snapshot['opponent_disconnected'])
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX file permissions')
+    def test_posix_saved_session_restores_match_after_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / 'sessions'
+            with patch('client.net.session_store.SESSION_DIR', directory):
+                code = self.white['room_code']
+                save_session('Alice', code, self.black['token'], 'black')
+                self.rooms.on_disconnect('black')
+                request = room_request('alice', code.lower())
+                self.assertEqual(request['type'], 'RESUME')
+                deliveries = self.rooms.handle_message('new_black', request)
+                snapshot = next(msg for conn, msg in deliveries if conn == 'new_black')
+                self.assertEqual(snapshot['type'], 'GAME_START')
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+                session_file = next(directory.glob('*.bin'))
+                self.assertEqual(stat.S_IMODE(session_file.stat().st_mode), 0o600)
+                delete_session('Alice', code)
+                self.assertEqual(room_request('Alice', code)['type'], 'JOIN_ROOM')
 
     def test_expired_session_receives_finished_game(self):
         with patch('server.rooms.time.monotonic', return_value=100) as clock:
