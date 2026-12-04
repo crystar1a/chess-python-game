@@ -5,9 +5,21 @@ import unittest
 import queue
 import time
 
-from shared.protocol import MAX_FRAME, MessageType, encode_frame, make_message, recv_exact, recv_frame
+from shared.protocol import (
+    MAX_FRAME,
+    MAX_UDP_DATAGRAM,
+    MessageType,
+    decode_datagram,
+    encode_datagram,
+    encode_frame,
+    make_message,
+    recv_exact,
+    recv_frame,
+)
 from client.net.tcp_client import TCPClient
+from client.net.udp_chat import UDPChatClient
 from server.net.tcp_server import TCPServer
+from server.net.udp_server import UDPServer
 from server.rooms import RoomManager
 
 
@@ -74,9 +86,20 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             encode_frame([])
 
+    def test_udp_datagram_roundtrip_and_validation(self):
+        msg = make_message(MessageType.CHAT_SEND, token='abc', text='Xin chào Việt Nam')
+        data = encode_datagram(msg)
+        self.assertEqual(decode_datagram(data), msg)
+        with self.assertRaises(ValueError):
+            encode_datagram({'data': 'x' * MAX_UDP_DATAGRAM})
+        for raw in (b'', b'{bad', b'[]', b'{"n":NaN}'):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    decode_datagram(raw)
+
 
 class TCPIntegrationTests(unittest.TestCase):
-    def test_chat_between_room_players_over_tcp(self):
+    def test_chat_between_room_players_over_udp(self):
         rooms = RoomManager()
         lock = threading.RLock()
         def on_message(conn, message):
@@ -85,9 +108,16 @@ class TCPIntegrationTests(unittest.TestCase):
         def on_disconnect(conn):
             with lock:
                 server.send_many(rooms.on_disconnect(conn))
+        def on_udp_message(addr, message):
+            with lock:
+                udp_server.send_many(rooms.handle_udp_message(addr, message))
         server = TCPServer('127.0.0.1', 0, on_message, on_disconnect)
+        udp_server = UDPServer('127.0.0.1', 0, on_udp_message)
+        udp_server.start()
+        rooms.udp_port = udp_server.port
         server.start()
         self.addCleanup(server.close)
+        self.addCleanup(udp_server.close)
         white = TCPClient('127.0.0.1', server.port)
         black = TCPClient('127.0.0.1', server.port)
         self.addCleanup(white.close)
@@ -101,13 +131,37 @@ class TCPIntegrationTests(unittest.TestCase):
                 time.sleep(0.01)
             self.fail('Missing ' + kind)
         white.send({'type': 'CREATE_ROOM'})
-        room = receive(white, 'WELCOME')['room_code']
-        black.send({'type': 'JOIN_ROOM', 'room_code': room})
+        white_welcome = receive(white, 'WELCOME')
+        self.assertEqual(white_welcome['udp_port'], udp_server.port)
+        black.send({'type': 'JOIN_ROOM', 'room_code': white_welcome['room_code']})
+        black_welcome = receive(black, 'WELCOME')
         receive(white, 'GAME_START')
-        white.send({'type': 'CHAT_SEND', 'text': 'Xin chào ♞'})
-        received = receive(black, 'CHAT_MESSAGE')
+
+        white_chat = UDPChatClient('127.0.0.1', white_welcome['udp_port'], white_welcome['token'])
+        black_chat = UDPChatClient('127.0.0.1', black_welcome['udp_port'], black_welcome['token'])
+        self.addCleanup(white_chat.close)
+        self.addCleanup(black_chat.close)
+        # Wait briefly so both registrations arrive before sending
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            with lock:
+                if len(rooms._rooms[white_welcome['room_code']]['udp_addrs']) == 2:
+                    break
+            time.sleep(0.01)
+
+        white_chat.send_chat('Xin chào ♞')
+        received = receive(black_chat, 'CHAT_MESSAGE')
         self.assertEqual(received['text'], 'Xin chào ♞')
         self.assertEqual(received['color'], 'white')
+        echoed = receive(white_chat, 'CHAT_MESSAGE')
+        self.assertEqual(echoed['text'], 'Xin chào ♞')
+
+        # Invalid token over UDP is rejected
+        bad_chat = UDPChatClient('127.0.0.1', udp_server.port, 'invalid-token')
+        self.addCleanup(bad_chat.close)
+        bad_chat.send_chat('Hi')
+        rejected = receive(bad_chat, 'CHAT_REJECTED')
+        self.assertEqual(rejected['reason'], 'chat_unavailable')
 
     def test_list_rooms_then_join_over_tcp(self):
         rooms = RoomManager()

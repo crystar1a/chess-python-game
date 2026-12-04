@@ -84,25 +84,53 @@ class RoomManagerTests(unittest.TestCase):
         self.rm.handle_message('a', {'type': 'AUTH_GUEST', 'username': 'Alice'})
         self.addCleanup(self.rm.auth_service.store.close)
         self.rm.handle_message('b', {'type': 'AUTH_GUEST', 'username': 'Bob'})
-        code = self.rm.handle_message('a', {'type': 'CREATE_ROOM'})[0][1]['room_code']
-        self.rm.handle_message('b', {'type': 'JOIN_ROOM', 'room_code': code})
-        self.rm.handle_message('other', {'type': 'CREATE_ROOM'})
-        deliveries = self.rm.handle_message('a', {'type': 'CHAT_SEND', 'sender': 'Fake', 'text': 'Xin chào'})
-        self.assertEqual({conn for conn, _ in deliveries}, {'a', 'b'})
+        white_welcome = self.rm.handle_message('a', {'type': 'CREATE_ROOM'})[0][1]
+        joined = self.rm.handle_message('b', {'type': 'JOIN_ROOM', 'room_code': white_welcome['room_code']})
+        black_welcome = next(msg for conn, msg in joined if conn == 'b' and msg['type'] == 'WELCOME')
+        other_welcome = self.rm.handle_message('other', {'type': 'CREATE_ROOM'})[0][1]
+
+        addr_a = ('127.0.0.1', 40001)
+        addr_b = ('127.0.0.1', 40002)
+        addr_other = ('127.0.0.1', 40003)
+        self.assertEqual(self.rm.handle_udp_message(addr_a, {'type': 'CHAT_REGISTER', 'token': white_welcome['token']}), [])
+        self.assertEqual(self.rm.handle_udp_message(addr_b, {'type': 'CHAT_REGISTER', 'token': black_welcome['token']}), [])
+
+        deliveries = self.rm.handle_udp_message(
+            addr_a, {'type': 'CHAT_SEND', 'token': white_welcome['token'], 'sender': 'Fake', 'text': 'Xin chào'}
+        )
+        self.assertEqual({addr for addr, _ in deliveries}, {addr_a, addr_b})
         self.assertTrue(all(msg['sender'] == 'Alice' and msg['text'] == 'Xin chào' for _, msg in deliveries))
-        self.assertEqual(self.rm.handle_message('other', {'type': 'CHAT_SEND', 'text': 'Hi'})[0][1]['type'], 'CHAT_REJECTED')
+        self.assertEqual(
+            self.rm.handle_udp_message(addr_other, {'type': 'CHAT_SEND', 'token': other_welcome['token'], 'text': 'Hi'})[0][1]['type'],
+            'CHAT_REJECTED',
+        )
+        self.assertEqual(self.rm.handle_message('a', {'type': 'CHAT_SEND', 'text': 'Hi'})[0][1]['reason'], 'unknown_message_type')
 
     def test_chat_rejects_invalid_disconnected_and_finished(self):
-        code = self.rm.handle_message('a', {'type': 'CREATE_ROOM'})[0][1]['room_code']
+        white_welcome = self.rm.handle_message('a', {'type': 'CREATE_ROOM'})[0][1]
+        code = white_welcome['room_code']
         self.rm.handle_message('b', {'type': 'JOIN_ROOM', 'room_code': code})
+        addr_a = ('127.0.0.1', 40011)
         for text in ('', '   ', 'x' * 501, None, 'hi\nthere'):
             with self.subTest(text=text):
-                self.assertEqual(self.rm.handle_message('a', {'type': 'CHAT_SEND', 'text': text})[0][1]['type'], 'CHAT_REJECTED')
-        self.assertEqual(self.rm.handle_message('a', {'type': 'CHAT_SEND', 'text': 'x' * 500})[0][1]['type'], 'CHAT_MESSAGE')
+                self.assertEqual(
+                    self.rm.handle_udp_message(addr_a, {'type': 'CHAT_SEND', 'token': white_welcome['token'], 'text': text})[0][1]['type'],
+                    'CHAT_REJECTED',
+                )
+        self.assertEqual(
+            self.rm.handle_udp_message(addr_a, {'type': 'CHAT_SEND', 'token': white_welcome['token'], 'text': 'x' * 500})[0][1]['type'],
+            'CHAT_MESSAGE',
+        )
         self.rm.on_disconnect('b')
-        self.assertEqual(self.rm.handle_message('a', {'type': 'CHAT_SEND', 'text': 'hi'})[0][1]['reason'], 'chat_unavailable')
+        self.assertEqual(
+            self.rm.handle_udp_message(addr_a, {'type': 'CHAT_SEND', 'token': white_welcome['token'], 'text': 'hi'})[0][1]['reason'],
+            'chat_unavailable',
+        )
         self.rm._rooms[code]['match'].result = '1-0'
-        self.assertEqual(self.rm.handle_message('a', {'type': 'CHAT_SEND', 'text': 'hi'})[0][1]['reason'], 'chat_unavailable')
+        self.assertEqual(
+            self.rm.handle_udp_message(addr_a, {'type': 'CHAT_SEND', 'token': white_welcome['token'], 'text': 'hi'})[0][1]['reason'],
+            'chat_unavailable',
+        )
 
     def test_list_rooms_only_shows_waiting_rooms(self):
         self.rm.handle_message('host', {'type': 'AUTH_GUEST', 'username': 'Alice'})

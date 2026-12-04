@@ -29,7 +29,7 @@ python main.py
 
 ## Chơi online
 
-Máy chủ chạy `python -m server.main`. Khi chọn **Chơi Online**, nhập địa chỉ IP hoặc tên máy server (có thể kèm cổng, mặc định `8765`); game ghi nhớ địa chỉ cho lần sau. Chọn **Danh sách phòng** để xem và tham gia phòng đang chờ trên server đó, hoặc **Vào phòng** để nhập mã. Nếu chơi qua Tailscale, dùng địa chỉ Tailscale của máy chạy server và bảo đảm hai máy được cấp quyền kết nối. Kết nối TCP chưa có TLS; không mở server trực tiếp ra Internet công cộng.
+Máy chủ chạy `python -m server.main` (mở TCP cổng `8765` cho điều khiển ván đấu và UDP cổng `8766` cho trò chuyện trong ván). Khi chọn **Chơi Online**, nhập địa chỉ IP hoặc tên máy server (có thể kèm cổng TCP, mặc định `8765`); game ghi nhớ địa chỉ cho lần sau. Chọn **Danh sách phòng** để xem và tham gia phòng đang chờ trên server đó, hoặc **Vào phòng** để nhập mã. Nếu chơi qua Tailscale, dùng địa chỉ Tailscale của máy chạy server và bảo đảm hai máy được cấp quyền kết nối. Kết nối TCP/UDP chưa có TLS/DTLS; không mở server trực tiếp ra Internet công cộng.
 
 ## Stockfish local và REST API
 

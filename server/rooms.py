@@ -14,13 +14,29 @@ from server.auth import AuthService, UserStore
 class RoomManager:
     """Quản lý phòng 2 người và phiên trên RAM, bảo vệ bởi threading.RLock."""
 
-    def __init__(self, auth_service=None):
+    def __init__(self, auth_service=None, udp_port=None):
         self._lock = threading.RLock()
         self.auth_service = auth_service
+        self.udp_port = udp_port
         self._conn_to_user = {}
         self._rooms = {}        # room_code -> room dict
         self._conn_to_room = {} # conn_id -> room_code
         self._conn_to_color = {}# conn_id -> chess.WHITE / chess.BLACK
+
+    def _with_udp_port(self, message):
+        if self.udp_port is not None:
+            message['udp_port'] = self.udp_port
+        return message
+
+    def _find_room_by_token(self, token):
+        if not isinstance(token, str) or not token or not token.isascii():
+            return None, None, None
+        for code, room in self._rooms.items():
+            if secrets.compare_digest(token, room['token']):
+                return code, room, chess.WHITE
+            if secrets.compare_digest(token, room['black_token']):
+                return code, room, chess.BLACK
+        return None, None, None
 
     def handle_message(self, conn_id, msg):
         """Router thuần logic. Trả về danh sách (recipient_conn_id, message_dict)."""
@@ -38,8 +54,6 @@ class RoomManager:
                 return [(conn_id, make_message(MessageType.ROOM_LIST, rooms=chunk, first=i == 0, complete=i == len(chunks) - 1)) for i, chunk in enumerate(chunks)]
             if msg_type == MessageType.MOVE_REQUEST:
                 return self._handle_move_request(conn_id, msg)
-            if msg_type == MessageType.CHAT_SEND:
-                return self._handle_chat(conn_id, msg)
             if msg_type == MessageType.RESUME:
                 return self._handle_resume(conn_id, msg)
             if msg_type == MessageType.PING:
@@ -96,6 +110,7 @@ class RoomManager:
             'token': token,
             'black_token': secrets.token_urlsafe(32),
             'disconnected': {},
+            'udp_addrs': {},
             'white_conn': conn_id,
             'black_conn': None,
             'match': None,
@@ -104,12 +119,12 @@ class RoomManager:
         self._rooms[code] = room
         self._conn_to_room[conn_id] = code
         self._conn_to_color[conn_id] = chess.WHITE
-        return [(conn_id, make_message(
+        return [(conn_id, self._with_udp_port(make_message(
             MessageType.WELCOME,
             room_code=code,
             token=token,
             color='white',
-        ))]
+        )))]
 
     def _handle_join_room(self, conn_id, msg):
         code = msg.get('room_code')
@@ -126,7 +141,7 @@ class RoomManager:
         game_start = self._start_match(room)
         return [
             (room['white_conn'], game_start),
-            (conn_id, make_message(MessageType.WELCOME, room_code=code, token=room['black_token'], color='black')),
+            (conn_id, self._with_udp_port(make_message(MessageType.WELCOME, room_code=code, token=room['black_token'], color='black'))),
             (conn_id, game_start),
         ]
 
@@ -136,7 +151,7 @@ class RoomManager:
         match = ChessMatch(room['white_conn'], room['black_conn'], room['minutes'], room['minutes'])
         room['match'] = match
 
-        game_start = make_message(
+        game_start = self._with_udp_port(make_message(
             MessageType.GAME_START,
             room_code=code,
             fen=match.board.fen(),
@@ -149,7 +164,7 @@ class RoomManager:
             reason=None,
             white_name=self._conn_to_user.get(room['white_conn'], {}).get('username', 'White'),
             black_name=self._conn_to_user.get(conn_id, {}).get('username', 'Black'),
-        )
+        ))
         room['white_name'] = game_start['white_name']
         room['black_name'] = game_start['black_name']
 
@@ -176,10 +191,11 @@ class RoomManager:
         self._conn_to_room.pop(conn_id, None)
         self._conn_to_color.pop(conn_id, None)
         room.update(white_conn=opponent, black_conn=None, match=None, rematch_offer=None,
-                    token=secrets.token_urlsafe(32), black_token=secrets.token_urlsafe(32), disconnected={})
+                    token=secrets.token_urlsafe(32), black_token=secrets.token_urlsafe(32),
+                    disconnected={}, udp_addrs={})
         self._conn_to_color[opponent] = chess.WHITE
         return [(conn_id, make_message(MessageType.REMATCH_DECLINE)),
-                (opponent, make_message(MessageType.WELCOME, room_code=room['code'], token=room['token'], color='white')),
+                (opponent, self._with_udp_port(make_message(MessageType.WELCOME, room_code=room['code'], token=room['token'], color='white'))),
                 (opponent, make_message(MessageType.ROOM_STATE, reason='waiting_for_opponent'))]
 
     def _get_match(self, conn_id):
@@ -191,17 +207,31 @@ class RoomManager:
             return None, None
         return room, room['match']
 
-    def _handle_chat(self, conn_id, msg):
-        room, match = self._get_match(conn_id)
-        text = msg.get('text')
-        if match is None or match.result is not None or room['disconnected'] or not room['white_conn'] or not room['black_conn']:
-            return [(conn_id, make_message(MessageType.CHAT_REJECTED, reason='chat_unavailable'))]
-        if not isinstance(text, str) or not text.strip() or len(text) > 500 or any(ord(ch) < 32 for ch in text):
-            return [(conn_id, make_message(MessageType.CHAT_REJECTED, reason='invalid_message'))]
-        side = 'white' if self._conn_to_color.get(conn_id) == chess.WHITE else 'black'
-        name = room[side + '_name']
-        message = make_message(MessageType.CHAT_MESSAGE, sender=name, color=side, text=text.strip())
-        return [(room['white_conn'], message), (room['black_conn'], message)]
+    def handle_udp_message(self, addr, msg):
+        """Xử lý bản tin chat UDP (CHAT_REGISTER / CHAT_SEND). Trả về danh sách (addr, message_dict)."""
+        msg_type = msg.get('type')
+        with self._lock:
+            if msg_type not in (MessageType.CHAT_REGISTER, MessageType.CHAT_SEND):
+                return [(addr, make_message(MessageType.CHAT_REJECTED, reason='unknown_message_type'))]
+            _, room, color = self._find_room_by_token(msg.get('token'))
+            if room is None:
+                if msg_type == MessageType.CHAT_SEND:
+                    return [(addr, make_message(MessageType.CHAT_REJECTED, reason='chat_unavailable'))]
+                return []
+            room['udp_addrs'][color] = addr
+            if msg_type == MessageType.CHAT_REGISTER:
+                return []
+            match = room['match']
+            text = msg.get('text')
+            if match is None or match.result is not None or room['disconnected'] or not room['white_conn'] or not room['black_conn']:
+                return [(addr, make_message(MessageType.CHAT_REJECTED, reason='chat_unavailable'))]
+            if not isinstance(text, str) or not text.strip() or len(text) > 500 or any(ord(ch) < 32 for ch in text):
+                return [(addr, make_message(MessageType.CHAT_REJECTED, reason='invalid_message'))]
+            side = 'white' if color == chess.WHITE else 'black'
+            name = room[side + '_name']
+            message = make_message(MessageType.CHAT_MESSAGE, sender=name, color=side, text=text.strip())
+            recipients = [peer_addr for peer_addr in (room['udp_addrs'].get(chess.WHITE), room['udp_addrs'].get(chess.BLACK)) if peer_addr is not None]
+            return [(peer_addr, message) for peer_addr in recipients]
 
     def _handle_move_request(self, conn_id, msg):
         room, match = self._get_match(conn_id)
@@ -231,6 +261,7 @@ class RoomManager:
                 self._rooms.pop(code, None)
                 return []
             room['disconnected'][color] = time.monotonic() + 60
+            room['udp_addrs'].pop(color, None)
             room['white_conn' if color == chess.WHITE else 'black_conn'] = None
             opponent = room['black_conn' if color == chess.WHITE else 'white_conn']
             if opponent is None:
@@ -239,26 +270,22 @@ class RoomManager:
 
     def _handle_resume(self, conn_id, msg):
         token = msg.get('token')
-        if not isinstance(token, str) or not token or not token.isascii():
+        code, room, color = self._find_room_by_token(token)
+        if room is None:
             return [(conn_id, make_message(MessageType.ERROR, reason='invalid_resume_token'))]
-        for code, room in self._rooms.items():
-            color = chess.WHITE if secrets.compare_digest(token, room['token']) else chess.BLACK if secrets.compare_digest(token, room['black_token']) else None
-            if color is None:
-                continue
-            deadline = room['disconnected'].get(color)
-            if deadline is None:
-                return [(conn_id, make_message(MessageType.ERROR, reason='resume_expired'))]
-            match = room['match']
-            deliveries = self.check_timeouts()
-            room['disconnected'].pop(color)
-            room['white_conn' if color == chess.WHITE else 'black_conn'] = conn_id
-            self._conn_to_room[conn_id] = code
-            self._conn_to_color[conn_id] = color
-            result, _, reason = (match.result or '').partition(' - ')
-            snapshot = make_message(MessageType.GAME_START, room_code=code, color=match._color_name(color), fen=match.board.fen(), turn=match._color_name(match.board.turn), revision=match.revision, white_time=match.white_time, black_time=match.black_time, game_over=bool(match.result), result=result or None, reason=reason or None, moves=[move.uci() for move in match.board.move_stack], white_name=room['white_name'], black_name=room['black_name'], opponent_disconnected=not color in room['disconnected'])
-            opponent = room['black_conn' if color == chess.WHITE else 'white_conn']
-            return deliveries + [(conn_id, snapshot)] + ([(opponent, make_message(MessageType.ROOM_STATE, reason='opponent_reconnected'))] if opponent else [])
-        return [(conn_id, make_message(MessageType.ERROR, reason='invalid_resume_token'))]
+        deadline = room['disconnected'].get(color)
+        if deadline is None:
+            return [(conn_id, make_message(MessageType.ERROR, reason='resume_expired'))]
+        match = room['match']
+        deliveries = self.check_timeouts()
+        room['disconnected'].pop(color)
+        room['white_conn' if color == chess.WHITE else 'black_conn'] = conn_id
+        self._conn_to_room[conn_id] = code
+        self._conn_to_color[conn_id] = color
+        result, _, reason = (match.result or '').partition(' - ')
+        snapshot = self._with_udp_port(make_message(MessageType.GAME_START, room_code=code, color=match._color_name(color), fen=match.board.fen(), turn=match._color_name(match.board.turn), revision=match.revision, white_time=match.white_time, black_time=match.black_time, game_over=bool(match.result), result=result or None, reason=reason or None, moves=[move.uci() for move in match.board.move_stack], white_name=room['white_name'], black_name=room['black_name'], opponent_disconnected=not color in room['disconnected']))
+        opponent = room['black_conn' if color == chess.WHITE else 'white_conn']
+        return deliveries + [(conn_id, snapshot)] + ([(opponent, make_message(MessageType.ROOM_STATE, reason='opponent_reconnected'))] if opponent else [])
 
     def check_timeouts(self):
         with self._lock:

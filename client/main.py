@@ -28,8 +28,9 @@ from client.input.mouse_controller import resolve_drop, select_square, square_at
 from client.net.auth_client import ConnectionUnavailable, exchange
 from client.net.session_store import save_session, room_request, delete_session
 from client.net.server_config import load_address, save_address, parse_address
+from client.net.udp_chat import UDPChatClient
 from server.auth import normalize_username
-from shared.protocol import DEFAULT_TCP_PORT, MessageType, make_message
+from shared.protocol import DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, MessageType, make_message
 
 MINUTES_OPTIONS = (5, 10, 15, None)
 
@@ -91,6 +92,8 @@ def run():
     connect_error = None
     controller = None
     client = None
+    udp_chat = None
+    room_token = None
 
     selected = None
     promotion = None
@@ -189,6 +192,28 @@ def run():
                 rejected_reason = 'Không thể sao chép mã phòng'
                 reject_until = time.monotonic() + 3
 
+    def close_udp_chat():
+        nonlocal udp_chat, room_token
+        if udp_chat is not None:
+            udp_chat.close()
+            udp_chat = None
+        room_token = None
+
+    def sync_udp_chat(token, udp_port=None):
+        nonlocal udp_chat, room_token
+        if token:
+            room_token = token
+        if not room_token:
+            return
+        port = udp_port or (udp_chat.port if udp_chat is not None else DEFAULT_UDP_PORT)
+        if udp_chat is not None and (udp_chat.host != server_host or udp_chat.port != port):
+            udp_chat.close()
+            udp_chat = None
+        if udp_chat is None:
+            udp_chat = UDPChatClient(server_host, port, room_token)
+        else:
+            udp_chat.set_token(room_token)
+
     def stop_online():
         nonlocal controller, client, awaiting_accept, room_code, is_creator, player_disconnected, opponent_disconnected, rematch_modal, rematch_pending
         nonlocal chat_open, chat_focus, chat_text, chat_messages, chat_unread, chat_scroll
@@ -198,6 +223,7 @@ def run():
         if client is not None:
             client.close()
             client = None
+        close_udp_chat()
         reset_board_ui()
         awaiting_accept = False
         room_code = None
@@ -240,9 +266,26 @@ def run():
         nonlocal chat_text
         if (controller is not None and controller.mode == 'online' and not controller.game.result
                 and not player_disconnected and not opponent_disconnected and not controller.error
-                and chat_text.strip() and client is not None):
-            if safe_send(make_message(MessageType.CHAT_SEND, text=chat_text)):
-                chat_text = ''
+                and chat_text.strip() and udp_chat is not None):
+            try:
+                if udp_chat.send_chat(chat_text):
+                    chat_text = ''
+            except OSError:
+                pass
+
+    def handle_chat_event(msg):
+        nonlocal chat_messages, chat_scroll, chat_unread, rejected_reason, reject_until
+        mtype = msg.get('type')
+        if mtype == MessageType.CHAT_MESSAGE:
+            if controller is not None and state == 'game' and not controller.game.result:
+                chat_messages.append(msg)
+                chat_messages = chat_messages[-100:]
+                chat_scroll = 0
+                if not chat_open and msg.get('color') != ('white' if controller.game.player == chess.WHITE else 'black'):
+                    chat_unread += 1
+        elif mtype == MessageType.CHAT_REJECTED:
+            rejected_reason = 'Không thể gửi tin nhắn lúc này'
+            reject_until = now + 3
 
     while running:
         now = time.monotonic()
@@ -677,6 +720,7 @@ def run():
                     room_code = msg.get('room_code')
                     name = msg.get('color')
                     client.enable_reconnect(msg['token'])
+                    sync_udp_chat(msg['token'], msg.get('udp_port'))
                     try:
                         save_session(auth_session['username'], room_code, msg['token'], name)
                     except (OSError, ValueError):
@@ -708,11 +752,13 @@ def run():
                     reset_board_ui()
                     controller.error = None
                     rematch_pending = rematch_modal = False
-                    if getattr(client, '_token', None) and room_code:
+                    active_token = room_token or getattr(client, '_token', None)
+                    if active_token and room_code:
                         try:
-                            save_session(auth_session['username'], room_code, client._token, 'white' if color == chess.WHITE else 'black')
+                            save_session(auth_session['username'], room_code, active_token, 'white' if color == chess.WHITE else 'black')
                         except (OSError, ValueError):
                             pass
+                    sync_udp_chat(active_token, msg.get('udp_port'))
                     player_disconnected = False
                     opponent_disconnected = msg.get('opponent_disconnected', False)
                     state = 'game'
@@ -755,16 +801,8 @@ def run():
                 elif mtype == MessageType.REMATCH_DECLINE:
                     stop_online()
                     state = 'online_menu'
-                elif mtype == MessageType.CHAT_MESSAGE:
-                    if controller is not None and state == 'game' and not controller.game.result:
-                        chat_messages.append(msg)
-                        chat_messages = chat_messages[-100:]
-                        chat_scroll = 0
-                        if not chat_open and msg.get('color') != ('white' if controller.game.player == chess.WHITE else 'black'):
-                            chat_unread += 1
-                elif mtype == MessageType.CHAT_REJECTED:
-                    rejected_reason = 'Không thể gửi tin nhắn lúc này'
-                    reject_until = now + 3
+                elif mtype in (MessageType.CHAT_MESSAGE, MessageType.CHAT_REJECTED):
+                    handle_chat_event(msg)
                 elif mtype == MessageType.MOVE_ACCEPTED:
                     controller.apply_server_snapshot(msg)
                     controller.error = None
@@ -797,8 +835,13 @@ def run():
                         if client is not None:
                             client.close()
                             client = None
+                        close_udp_chat()
                         controller = None
                         state = 'online_menu'
+
+        if udp_chat is not None:
+            for msg in udp_chat.poll_messages():
+                handle_chat_event(msg)
 
         # Render
         screen.fill(theme.BG_APP)
@@ -961,6 +1004,7 @@ def run():
         controller.close()
     if client is not None:
         client.close()
+    close_udp_chat()
     pygame.quit()
 
 
