@@ -19,7 +19,7 @@ Giữ code dễ đọc, dễ bảo trì và tránh phình to khi xây dựng th�
 
 ## Kiến trúc client–server
 
-Cấu trúc hiện tại dùng TCP cho chế độ online. Phòng, ván và token phiên server nằm trong RAM (`dict` bảo vệ bởi `threading.RLock`); tài khoản được lưu trong SQLite. Lịch sử ván và đóng gói Docker thuộc giai đoạn sau.
+Cấu trúc hiện tại dùng TCP cho điều khiển ván online và UDP cho chat. Phòng, ván và token phiên server nằm trong RAM (`dict` bảo vệ bởi `threading.RLock`); tài khoản được lưu trong SQLite. Lịch sử ván và đóng gói Docker thuộc giai đoạn sau.
 
 ```text
 chess_online/
@@ -42,6 +42,7 @@ chess_online/
 │   │   └── stockfish.py
 │   └── net/
 │       ├── tcp_client.py
+│       ├── udp_chat.py
 │       ├── auth_client.py
 │       ├── session_store.py
 │       └── server_config.py
@@ -52,7 +53,8 @@ chess_online/
 │   ├── game/
 │   │   └── chess_match.py
 │   └── net/
-│       └── tcp_server.py
+│       ├── tcp_server.py
+│       └── udp_server.py
 ├── shared/
 │   └── protocol.py
 ├── tests/
@@ -64,8 +66,8 @@ chess_online/
 └── README.md
 ```
 
-- **Client**: `main.py` khởi tạo ứng dụng; `gui/` vẽ, quản lý tài nguyên và âm thanh; `input/` xử lý chuột; `game/` điều phối thông qua `GameController`; `ai/` tích hợp Stockfish cho chế độ bot; `net/` quản lý kết nối TCP và đẩy sự kiện qua `queue.Queue` để không chặn vòng lặp Pygame.
-- **Server**: `rooms.py` quản lý phòng và phiên người chơi trên RAM; `server/game/` dùng `python-chess` làm nguồn sự thật duy nhất để kiểm tra lượt, nước đi, đồng hồ và kết quả; `server/net/` xử lý socket TCP đa luồng.
+- **Client**: `main.py` khởi tạo ứng dụng; `gui/` vẽ, quản lý tài nguyên và âm thanh; `input/` xử lý chuột; `game/` điều phối thông qua `GameController`; `ai/` tích hợp Stockfish; `net/` quản lý TCP và chat UDP.
+- **Server**: `rooms.py` quản lý phòng và phiên người chơi trên RAM; `server/game/` dùng `python-chess` làm nguồn sự thật duy nhất để kiểm tra lượt, nước đi, đồng hồ và kết quả; `server/net/` xử lý socket TCP và UDP.
 - **Shared**: `shared/protocol.py` định nghĩa framing 4-byte big-endian (`!I`) + JSON UTF-8 và toàn bộ cấu trúc gói tin dùng chung.
 
 ## Thiết kế bản chơi với bot
@@ -95,7 +97,7 @@ chess_online/
 
 Sử dụng thư viện chuẩn `socket` + `threading` (`ThreadPoolExecutor` cho các kết nối TCP client, `threading.RLock` bảo vệ trạng thái phòng trên RAM, `queue.Queue` giao tiếp giữa luồng mạng và luồng Pygame).
 
-Client nhập/lưu địa chỉ server và lấy danh sách tất cả phòng đang chờ từ server đó qua TCP (`LIST_ROOMS`/`ROOM_LIST`). Người chơi vẫn có thể nhập mã phòng. Không triển khai UDP, tự dò server hoặc đo độ trễ trong kế hoạch hiện tại.
+Client nhập/lưu địa chỉ server và lấy danh sách tất cả phòng đang chờ từ server đó qua TCP (`LIST_ROOMS`/`ROOM_LIST`). Người chơi vẫn có thể nhập mã phòng. Chat trong ván dùng UDP; tự dò server và đo độ trễ không nằm trong kế hoạch hiện tại.
 
 Người dùng đã xác nhận kiểm thử hai máy qua Tailscale thành công đối với luồng TCP và danh sách phòng trên server đã chọn. Chưa suy ra rằng các trường hợp reconnect qua hai máy đã được kiểm thử đầy đủ.
 
@@ -110,10 +112,10 @@ Người dùng đã xác nhận kiểm thử hai máy qua Tailscale thành công
 3. [ ] **Bước 3 — Khôi phục phiên qua TCP (Reconnect 60 giây):**
    - Heartbeat TCP (`PING`/`PONG` mỗi 3s), tự động đóng socket chết sau 6s không phản hồi; kiểm tra theo chu kỳ 1s.
    - Giữ trạng thái phòng và `token` trên RAM trong 60 giây khi người chơi mất kết nối (đồng hồ vẫn chạy; quá 60s xử thua). Khi nối lại bằng `RESUME` + `token`, server trả về toàn bộ trạng thái hiện tại (màu quân, FEN, nước cuối, đồng hồ, `revision`).
-   - Khi mở lại ứng dụng, người chơi nhập cùng tên và mã phòng tại **Vào phòng**; client dùng phiên đã lưu để gửi `RESUME`. Phiên cục bộ hiện dùng Windows DPAPI. Cần kiểm thử đầy đủ hết hạn, sai token và các trường hợp ngắt mạng qua hai máy.
-4. [ ] **Bước 4 — Chat trong ván online qua TCP:**
+   - Khi mở lại ứng dụng, người chơi nhập cùng tên và mã phòng tại **Vào phòng**; client dùng phiên đã lưu để gửi `RESUME`. Windows dùng DPAPI; Linux/POSIX lưu token không mã hóa trong thư mục trạng thái người dùng với quyền truy cập giới hạn. Cần kiểm thử trực tiếp trên Linux và các trường hợp ngắt mạng qua hai máy.
+4. [ ] **Bước 4 — Chat trong ván online qua UDP:**
    - Cho hai người trong cùng phòng nhắn tin khi ván đang diễn ra; nút Chat chuyển đổi giữa panel chat và lịch sử nước đi. Thiết kế chi tiết: `docs/superpowers/specs/2026-11-28-room-chat-design.md`.
-   - Đã triển khai chat và kiểm thử tự động TCP, xác thực phòng, giới hạn 500 ký tự/tin và hiển thị panel. Client giữ 100 tin gần nhất trong RAM; tin bị bỏ lỡ khi ngắt kết nối không được khôi phục. Còn kiểm thử thủ công hai máy, nhập tiếng Việt và mất/kết nối lại trước khi đánh dấu hoàn tất.
+   - Chat đã chuyển sang UDP; điều khiển ván và reconnect vẫn dùng TCP. Tin nhắn giới hạn 500 ký tự, client giữ 100 tin gần nhất trong RAM; tin bị bỏ lỡ khi ngắt kết nối không được khôi phục. Còn kiểm thử thủ công trên hai máy, nhập tiếng Việt và mất/kết nối lại trước khi đánh dấu hoàn tất.
    - Đã có menu Online: nhập/lưu địa chỉ server, tạo phòng, xem danh sách phòng đang chờ từ server đã chọn và nhập mã phòng.
 
 ### Tiến độ và việc tiếp theo
@@ -123,4 +125,4 @@ Người dùng đã xác nhận kiểm thử hai máy qua Tailscale thành công
 - Tiếp theo: kiểm thử thủ công chat trên hai máy (bật/tắt panel, tin chưa đọc, tiếng Việt, tin dài/rỗng, ván kết thúc, mất/kết nối lại và ván mới); xử lý lỗi phát hiện trước khi xác nhận bước chat hoàn tất.
 - Hoàn thiện kiểm thử các trường hợp biên của reconnect, luật hết giờ và chế độ bot; sau đó cập nhật TCD/UCD theo hành vi đã kiểm chứng.
 - Lưu lịch sử ván PGN và đóng gói Docker thuộc giai đoạn sau. Chưa triển khai TLS cho TCP game, không mở server trực tiếp ra Internet công cộng trong trạng thái hiện tại.
-- Các thay đổi về ván mới, giao diện phòng chờ, danh sách phòng và chat hiện chưa commit/push.
+- Trên nhánh `Chat-UDP`, bản sửa lưu phiên reconnect cho Linux từ nhánh `fix/reconnect-linux` đã được áp dụng; cần kiểm thử trực tiếp trên Linux. Chat UDP giữ nguyên theo nhánh này.
